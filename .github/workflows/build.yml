@@ -1,0 +1,58 @@
+name: Build APK
+
+# repo-র root-এ একটি .zip (প্রজেক্ট) রাখলেই হবে; workflow নিজে unzip করে build করে
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # প্রজেক্ট zip খুঁজে unzip; settings.gradle(.kts) যে ফোল্ডারে সেটাই প্রজেক্ট root
+      - name: Unzip project
+        run: |
+          ZIP=$(ls *.zip 2>/dev/null | head -1)
+          if [ -z "$ZIP" ]; then echo "::error::repo-র root-এ কোনো .zip নেই"; exit 1; fi
+          echo "zip: $ZIP"
+          mkdir -p _proj
+          unzip -q "$ZIP" -d _proj
+          S=$(find _proj \( -name settings.gradle.kts -o -name settings.gradle \) -not -path '*/.github/*' | head -1)
+          if [ -z "$S" ]; then echo "::error::zip-এর ভেতরে settings.gradle পাওয়া যায়নি"; exit 1; fi
+          echo "PROJ_DIR=$(dirname "$S")" >> "$GITHUB_ENV"
+
+      # NDK ও CMake নিশ্চিত করা (native build-এর জন্য)
+      - name: Install NDK and CMake
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "cmake;3.22.1" "ndk;26.1.10909125" > /dev/null
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build debug APK
+        working-directory: ${{ env.PROJ_DIR }}
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pano360-debug-apk
+          path: ${{ env.PROJ_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+
+      # build ব্যর্থ হলে রিপোর্ট ডাউনলোডের জন্য
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-reports
+          path: ${{ env.PROJ_DIR }}/app/build/reports
+          if-no-files-found: ignore
