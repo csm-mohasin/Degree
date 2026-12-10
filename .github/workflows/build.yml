@@ -1,15 +1,13 @@
 name: Build APK
 
-# repo-র root-এ একটি .zip (প্রজেক্ট) রাখলেই হবে; workflow নিজে unzip করে build করে
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -18,7 +16,6 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      # প্রজেক্ট zip খুঁজে unzip; settings.gradle(.kts) যে ফোল্ডারে সেটাই প্রজেক্ট root
       - name: Unzip project
         run: |
           ZIP=$(ls *.zip 2>/dev/null | head -1)
@@ -30,36 +27,38 @@ jobs:
           if [ -z "$S" ]; then echo "::error::zip-এর ভেতরে settings.gradle পাওয়া যায়নি"; exit 1; fi
           echo "PROJ_DIR=$(dirname "$S")" >> "$GITHUB_ENV"
 
-      # NDK ও CMake নিশ্চিত করা (native build-এর জন্য)
-      - name: Install NDK and CMake
+      - name: Install NDK + CMake
         run: |
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" "cmake;3.22.1" "ndk;26.1.10909125" > /dev/null
 
-      # Maven-এর OpenCV AAR-এ stitching নেই, তাই নিজে build করি (প্রথমবার ~২০ মিনিট, পরে cache)
       - name: Cache OpenCV
-        id: ocvcache
+        id: ocv
         uses: actions/cache@v4
         with:
           path: ocv-cache
           key: opencv-4.10.0-android-stitching-v1
 
-      - name: Build OpenCV (stitching সহ)
-        if: steps.ocvcache.outputs.cache-hit != 'true'
+      # OpenCV source workspace-এর বাইরে ($RUNNER_TEMP) build হয়,
+      # তাই setup-gradle-এর wrapper validation আর OpenCV-র gradle-wrapper.jar দেখবে না
+      - name: Build OpenCV (stitching)
+        if: steps.ocv.outputs.cache-hit != 'true'
         run: |
           set -e
+          OUT="$GITHUB_WORKSPACE/ocv-cache"
           NDK="$ANDROID_HOME/ndk/26.1.10909125"
           export PATH="$ANDROID_HOME/cmake/3.22.1/bin:$PATH"
+          cd "$RUNNER_TEMP"
           curl -fsSL -o ocv.tar.gz https://github.com/opencv/opencv/archive/refs/tags/4.10.0.tar.gz
           tar xzf ocv.tar.gz
-          mkdir -p ocv-cache/include
+          mkdir -p "$OUT/include"
           for ABI in arm64-v8a armeabi-v7a; do
             echo "=== OpenCV $ABI ==="
             cmake -S opencv-4.10.0 -B b-$ABI -G Ninja \
               -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
               -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-24 -DANDROID_STL=c++_shared \
-              -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/i-$ABI" \
+              -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/i-$ABI" \
               -DBUILD_SHARED_LIBS=OFF \
               -DBUILD_LIST=core,imgproc,imgcodecs,features2d,flann,calib3d,stitching \
               -DBUILD_JAVA=OFF -DBUILD_opencv_java=OFF -DBUILD_ANDROID_PROJECTS=OFF \
@@ -70,16 +69,17 @@ jobs:
               -DWITH_OPENEXR=OFF -DWITH_FFMPEG=OFF -DWITH_OPENCL=OFF -DWITH_IPP=OFF \
               -DWITH_ITT=OFF -DWITH_CAROTENE=OFF -DWITH_PROTOBUF=OFF
             cmake --build b-$ABI --target install -j"$(nproc)"
-            mkdir -p ocv-cache/$ABI
-            find i-$ABI -name '*.a' -exec cp {} ocv-cache/$ABI/ \;
-            ls ocv-cache/$ABI
+            mkdir -p "$OUT/$ABI"
+            find "$RUNNER_TEMP/i-$ABI" -name '*.a' -exec cp {} "$OUT/$ABI/" \;
+            ls "$OUT/$ABI"
             rm -rf b-$ABI
           done
-          H=$(find i-arm64-v8a -type d -name opencv2 | head -1)
-          cp -r "$(dirname "$H")"/. ocv-cache/include/
-          test -f ocv-cache/include/opencv2/stitching.hpp
+          H=$(find "$RUNNER_TEMP/i-arm64-v8a" -type d -name opencv2 | head -1)
+          cp -r "$(dirname "$H")"/. "$OUT/include/"
+          test -f "$OUT/include/opencv2/stitching.hpp"
+          rm -rf opencv-4.10.0 ocv.tar.gz i-arm64-v8a i-armeabi-v7a
 
-      - name: Put OpenCV into project
+      - name: Copy OpenCV into project
         run: cp -r ocv-cache "$PROJ_DIR/ocv"
 
       - uses: gradle/actions/setup-gradle@v4
@@ -95,7 +95,6 @@ jobs:
           name: pano360-debug-apk
           path: ${{ env.PROJ_DIR }}/app/build/outputs/apk/debug/app-debug.apk
 
-      # build ব্যর্থ হলে রিপোর্ট ডাউনলোডের জন্য
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
