@@ -9,6 +9,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -35,6 +36,51 @@ jobs:
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" "cmake;3.22.1" "ndk;26.1.10909125" > /dev/null
+
+      # Maven-এর OpenCV AAR-এ stitching নেই, তাই নিজে build করি (প্রথমবার ~২০ মিনিট, পরে cache)
+      - name: Cache OpenCV
+        id: ocvcache
+        uses: actions/cache@v4
+        with:
+          path: ocv-cache
+          key: opencv-4.10.0-android-stitching-v1
+
+      - name: Build OpenCV (stitching সহ)
+        if: steps.ocvcache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          NDK="$ANDROID_HOME/ndk/26.1.10909125"
+          export PATH="$ANDROID_HOME/cmake/3.22.1/bin:$PATH"
+          curl -fsSL -o ocv.tar.gz https://github.com/opencv/opencv/archive/refs/tags/4.10.0.tar.gz
+          tar xzf ocv.tar.gz
+          mkdir -p ocv-cache/include
+          for ABI in arm64-v8a armeabi-v7a; do
+            echo "=== OpenCV $ABI ==="
+            cmake -S opencv-4.10.0 -B b-$ABI -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-24 -DANDROID_STL=c++_shared \
+              -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/i-$ABI" \
+              -DBUILD_SHARED_LIBS=OFF \
+              -DBUILD_LIST=core,imgproc,imgcodecs,features2d,flann,calib3d,stitching \
+              -DBUILD_JAVA=OFF -DBUILD_opencv_java=OFF -DBUILD_ANDROID_PROJECTS=OFF \
+              -DBUILD_ANDROID_EXAMPLES=OFF -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF \
+              -DBUILD_EXAMPLES=OFF -DBUILD_DOCS=OFF -DBUILD_opencv_apps=OFF \
+              -DBUILD_ZLIB=ON -DBUILD_JPEG=ON -DBUILD_PNG=ON \
+              -DWITH_TIFF=OFF -DWITH_WEBP=OFF -DWITH_OPENJPEG=OFF -DWITH_JASPER=OFF \
+              -DWITH_OPENEXR=OFF -DWITH_FFMPEG=OFF -DWITH_OPENCL=OFF -DWITH_IPP=OFF \
+              -DWITH_ITT=OFF -DWITH_CAROTENE=OFF -DWITH_PROTOBUF=OFF
+            cmake --build b-$ABI --target install -j"$(nproc)"
+            mkdir -p ocv-cache/$ABI
+            find i-$ABI -name '*.a' -exec cp {} ocv-cache/$ABI/ \;
+            ls ocv-cache/$ABI
+            rm -rf b-$ABI
+          done
+          H=$(find i-arm64-v8a -type d -name opencv2 | head -1)
+          cp -r "$(dirname "$H")"/. ocv-cache/include/
+          test -f ocv-cache/include/opencv2/stitching.hpp
+
+      - name: Put OpenCV into project
+        run: cp -r ocv-cache "$PROJ_DIR/ocv"
 
       - uses: gradle/actions/setup-gradle@v4
         with:
